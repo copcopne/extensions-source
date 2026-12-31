@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Softkomik"
-    versionCode = 7
+    versionCode = 10
     contentWarning = ContentWarning.SAFE
 
     source {

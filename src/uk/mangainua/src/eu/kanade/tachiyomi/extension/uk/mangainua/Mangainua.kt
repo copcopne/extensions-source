@@ -16,8 +16,8 @@ import keiyoushi.source.model.Page
 import keiyoushi.source.model.SChapter
 import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
-import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.escapeMarkdown
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
@@ -103,9 +103,7 @@ abstract class Mangainua :
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host == baseUrl.toHttpUrl().host && url.pathSegments[0] == "mangas" && url.encodedPath.endsWith(".html")) {
-            val tmpManga = SManga.create().apply {
-                this.url = url.encodedPath
-            }
+            val tmpManga = SManga(url = url.encodedPath, title = "Title")
             return getMangaUpdate(tmpManga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
         }
         return null
@@ -122,34 +120,46 @@ abstract class Mangainua :
 
         return SMangaUpdate(
             manga = {
-                if (fetchDetails) {
+                if (fetchDetails || manga.memo.getStringOrNull("id") == null) {
                     val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
-                    SManga.create().apply {
-                        url = newUrl
-                        title = document.selectFirst(".mt-title")!!.ownText()
-                        description = MarkdownDescription.Builder().apply {
-                            rating(
-                                document.selectFirst(".mgr-total .mgr-total__val")?.text()?.toDoubleOrNull(),
-                                votes = document.selectFirst(".mgr-summary__meta span[^data-votes]")?.text()?.toIntOrNull(),
-                            )
-                            description(document.selectFirst(".mt-desc")?.text())
-                        }.build()
-                        thumbnailUrl = document.selectFirst(".mt-cover img")?.imgAttr()
-                        status = when (document.selectFirst(".mt-status a")?.text()) {
-                            "Триває" -> SManga.Status.ONGOING
-                            "Заморожено" -> SManga.Status.ON_HIATUS
-                            "Покинуто" -> SManga.Status.CANCELLED
-                            "Закінчений" -> SManga.Status.COMPLETED
-                            else -> SManga.Status.UNKNOWN
-                        }
+                    val votes = document.selectFirst(".mgr-summary__meta span[^data-votes]")?.text()?.toIntOrNull()
+                    SManga(
+                        url = newUrl,
+                        title = document.selectFirst(".mt-title")!!.ownText(),
+                        description = document.selectFirst(".mt-desc")?.text()?.escapeMarkdown(),
+                        rating = document.selectFirst(".mgr-total .mgr-total__val")?.text()?.toDoubleOrNull()
+                            ?.takeIf { it > 0 && votes != 0 }
+                            ?.let { SManga.Rating.of(it, 10, votes) },
+                        thumbnailUrl = document.selectFirst(".mt-cover img")?.imgAttr(),
+                        status = if (document.selectFirst(".mt-tags-row .mt-tag--warn:contains(Ліцензовано)") != null) {
+                            SManga.Status.LICENSED
+                        } else {
+                            when (document.selectFirst(".mt-status a")?.text()) {
+                                "Триває" -> SManga.Status.ONGOING
+                                "Заморожено" -> SManga.Status.ON_HIATUS
+                                "Покинуто" -> SManga.Status.DROPPED
+                                "Закінчений" -> SManga.Status.COMPLETED
+                                else -> SManga.Status.UNKNOWN
+                            }
+                        },
                         genres = buildList {
                             document.selectFirst(".mt-tag--type")?.text()?.let(::add)
                             addAll(document.select(".mt-genres a").eachText())
-                        }
+                        },
+                        originalLanguage = when (document.selectFirst(".mt-tag--type")?.text()) {
+                            "Манґа", "Доджінші" -> "ja"
+                            "Манхва", "Вебманхва" -> "ko"
+                            "Маньхва", "Вебманьхва" -> "zh"
+                            "Мальопис" -> "uk"
+                            else -> null
+                        },
+                        stats = SManga.Stats(
+                            followers = document.select(".mt-userlists .value").mapNotNull { it.text().toLongOrNull() }.sum().takeIf { it > 0L },
+                        ),
                         memo = buildJsonObject {
                             put("id", mangaId)
-                        }
-                    }
+                        },
+                    )
                 } else {
                     manga
                 }

@@ -1,13 +1,16 @@
 package eu.kanade.tachiyomi.extension.en.webnex
 
 import android.content.SharedPreferences
+import android.webkit.WebResourceResponse
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
@@ -17,17 +20,22 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.comicTypeLanguage
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.languageTag
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.parseCount
+import keiyoushi.utils.runWebView
+import keiyoushi.utils.runWebViewBlocking
 import keiyoushi.utils.textOrNull
+import keiyoushi.utils.toTrackers
 import keiyoushi.utils.tryParse
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import okhttp3.Cookie
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -39,6 +47,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
@@ -48,28 +57,39 @@ abstract class Webnex :
     ConfigurableSource {
     private val preferences by getPreferencesLazy()
 
-    override fun OkHttpClient.Builder.configureClient() = addInterceptor(::seriesCookieInterceptor)
+    override fun OkHttpClient.Builder.configureClient() = addInterceptor(::scriptPageInterceptor)
 
-    // "Opening series" page: sets wnx_series from a script, then reloads
-    private fun seriesCookieInterceptor(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(chain.request())
-        if (response.body.contentType()?.subtype != "html") return response
-        val body = response.peekBody(4096).string()
-        if ("<title>Opening series</title>" !in body) return response
-        response.close()
-        if (!saveScriptCookie(response.request.url, body)) throw IOException("Open in WebView to load the series")
-        return chain.proceed(chain.request())
+    // Script-only page: sets a cookie for the client it was sent to, then reloads
+    private fun scriptPageInterceptor(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val response = chain.proceed(request)
+        if (!response.isScriptPage()) return response
+        val html = response.body.string()
+        try {
+            runWebViewBlocking<Unit>(chain.call()) {
+                userAgent = headers["User-Agent"]!!
+                interceptRequest { emptyResponse() }
+                // Read back, so the cookies are stored before the next request
+                onPageFinished { evaluateJs("document.cookie") { resolve(Unit) } }
+                loadData(response.request.url.toString(), html)
+            }
+        } catch (e: Exception) {
+            throw e as? IOException ?: IOException("Open in WebView, then try again", e)
+        }
+        val retry = chain.proceed(request)
+        if (retry.isScriptPage()) {
+            retry.close()
+            throw IOException("Open in WebView, then try again")
+        }
+        return retry
     }
 
-    // Either "name=value; Path=..." or ["name=value", "Path=...", ...].join("; ")
-    private fun saveScriptCookie(url: HttpUrl, html: String): Boolean {
-        val match = SCRIPT_COOKIE_REGEX.find(html) ?: return false
-        val cookie = Cookie.parse(url, STRING_LITERAL_REGEX.findAll(match.value).joinToString("; ") { it.groupValues[1] }) ?: return false
-        client.cookieJar.saveFromResponse(url, listOf(cookie))
-        return true
-    }
+    // The site's real pages load /_next/ assets from their head
+    private fun Response.isScriptPage() = isSuccessful && body.contentType()?.subtype == "html" && "/_next/" !in peekBody(16 * 1024).string()
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("coverage"), RatingFilter(preferences.rating)))
+    private fun emptyResponse() = WebResourceResponse("text/plain", "UTF-8", ByteArray(0).inputStream())
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter("popular"), RatingFilter(preferences.rating)))
 
     override suspend fun getLatestMangaList(page: Int): MangasPage = getCards(
         baseUrl.toHttpUrl().newBuilder().addQueryParameter("latest", page.toString()).build(),
@@ -89,12 +109,11 @@ abstract class Webnex :
     private suspend fun getCards(url: HttpUrl, section: String = ""): MangasPage {
         val document = client.get(url, Fetch.DOCUMENT).asDocument()
         val mangas = document.select("$section li.card-item a.card-link").map { element ->
-            SManga.create().apply {
-                this.url = element.absUrl("href").toHttpUrl().pathSegments[1]
-                title = element.selectFirst(".card-title")!!.text()
-                thumbnailUrl = element.selectFirst("img.cover-img")?.absUrl("src")
-                genres = listOfNotNull(element.selectFirst(".card-kind")?.textOrNull())
-            }
+            SManga(
+                url = element.absUrl("href").toHttpUrl().pathSegments[1],
+                title = element.selectFirst(".card-title")!!.text(),
+                thumbnailUrl = element.selectFirst("img.cover-img")?.absUrl("src"),
+            )
         }
         val hasNextPage = document.selectFirst("a[aria-label=Next page]") != null
 
@@ -125,7 +144,7 @@ abstract class Webnex :
         }
 
         return getMangaUpdate(
-            manga = SManga.create().apply { this.url = slug },
+            manga = SManga(url = slug, title = ""),
             chapters = emptyList(),
             fetchDetails = true,
             fetchChapters = false,
@@ -142,35 +161,7 @@ abstract class Webnex :
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asDocument()
         return SMangaUpdate(
-            manga = {
-                SManga.create().apply {
-                    url = manga.url
-                    title = document.selectFirst("h1.series-title")!!.text()
-                    thumbnailUrl = document.selectFirst(".series-top-cover img")?.absUrl("src")
-                    author = document.select(".series-credits a[href*=author=]").joinToString { it.text() }.ifEmpty { null }
-                    artist = document.select(".series-credits a[href*=artist=]").joinToString { it.text() }.ifEmpty { null }
-                    // Every genre and tag, including those behind the tag cloud's "+N more"
-                    val tags = document.extractNextJs<TagsDto> { it is JsonObject && "genres" in it && "tags" in it }!!
-                    genres = (document.select(".series-badges a[href*=kind=], .series-badges a[href*=demographic=]").map { it.text() } + tags.genres + tags.tags)
-                        .distinct()
-                    status = when (document.selectFirst(".series-badges li:has(.dot)")?.text()?.lowercase()) {
-                        "ongoing" -> SManga.Status.ONGOING
-                        "completed" -> SManga.Status.COMPLETED
-                        "hiatus" -> SManga.Status.ON_HIATUS
-                        "dropped" -> SManga.Status.CANCELLED
-                        else -> SManga.Status.UNKNOWN
-                    }
-                    // Year, original language and content rating; type and demographic are in genres
-                    val facts = document.select(".series-badges > li:not(:has(.dot, a[href*=kind=], a[href*=demographic=]))").map { it.text() }
-                    description = MarkdownDescription.Builder().apply {
-                        rating(document.selectFirst(".cover-score strong")?.text()?.toDoubleOrNull())
-                        info(*facts.toTypedArray())
-                        document.select(".series-desc p").forEach { description(it) }
-                        altTitles(document.select(".series-alt-name").map { it.text() }.filter { it != title }.distinct())
-                        links(document.select(".tracker-row a").map { it.attr("title") to it.absUrl("href") })
-                    }.build()
-                }
-            },
+            manga = { parseDetails(document, manga.url) },
             chapters = {
                 if (!fetchChapters) {
                     chapters
@@ -191,6 +182,47 @@ abstract class Webnex :
         )
     }
 
+    private fun parseDetails(document: Document, slug: String): SManga {
+        val kind = document.selectFirst(".series-badges a[href*=kind=]")?.text()
+        // Original language and content rating, a safe series has no rating
+        val facts = document.select(".series-badges > li.series-badge:not(:has(.dot))").map { it.text() }
+        val (ratings, languages) = facts.partition { it in CONTENT_RATINGS }
+        // Every genre and tag, including those behind the tag cloud's "+N more"
+        val tags = document.extractNextJs<TagsDto> { it is JsonObject && "genres" in it && "tags" in it }
+        val links = document.select(".tracker-row a").associate { it.attr("title") to it.absUrl("href") }
+
+        return SManga(
+            url = slug,
+            title = document.selectFirst("h1.series-title")?.text() ?: throw Exception("Series not found"),
+            altTitles = document.select(".series-alt-name").map { it.text() },
+            thumbnailUrl = document.selectFirst(".series-top-cover img")?.absUrl("src"),
+            author = document.select(".series-credits a[href*=author=]").joinToString { it.text() }.ifEmpty { null },
+            artist = document.select(".series-credits a[href*=artist=]").joinToString { it.text() }.ifEmpty { null },
+            status = when (document.selectFirst(".series-badges li:has(.dot)")?.text()?.lowercase()) {
+                "ongoing" -> SManga.Status.ONGOING
+                "completed" -> SManga.Status.COMPLETED
+                "hiatus" -> SManga.Status.ON_HIATUS
+                "cancelled" -> SManga.Status.CANCELLED
+                else -> SManga.Status.UNKNOWN
+            },
+            // "Chinese (Hong Kong)" is one of the site's languages
+            originalLanguage = languages.firstOrNull()?.let { languageTag(it.substringBefore(" (")) } ?: comicTypeLanguage(kind),
+            contentRating = CONTENT_RATINGS[ratings.firstOrNull()],
+            rating = SManga.Rating.of(document.selectFirst(".cover-score strong")?.text()?.toDoubleOrNull(), max = 10),
+            description = MarkdownDescription.Builder().apply {
+                document.select(".series-desc p").forEach { description(it) }
+            }.build(),
+            genres = (listOfNotNull(kind) + document.select(".series-badges a[href*=demographic=]").map { it.text() } + tags?.genres.orEmpty() + tags?.tags.orEmpty()).distinct(),
+            externalLinks = links.map { (label, url) -> SManga.ExternalLink(label, url) },
+            extraInfo = listOf(
+                SManga.ExtraInfo("Year", document.selectFirst(".series-badges a[href*=from=]")?.text()),
+                SManga.ExtraInfo("Content rating", ratings.firstOrNull()),
+            ),
+            trackers = links.values.toTrackers(),
+            stats = SManga.Stats(views = document.selectFirst(".series-stats span[title*=view]")?.attr("title")?.parseCount()?.takeIf { it > 0 }),
+        )
+    }
+
     // Each row is one chapter: the upload the site picked, plus the other groups' uploads in its dropdown.
     private fun parseChapters(document: Document, knownDates: Map<String, Long>): List<SChapter> {
         val hiddenGroups = commaList(PREF_HIDDEN_GROUPS)
@@ -202,28 +234,33 @@ abstract class Webnex :
             val link = element.selectFirst("a.ch-link")!!
             val number = link.selectFirst(".ch-num")!!.ownText()
             val chapterName = link.selectFirst(".ch-title")?.let { "Chapter $number: ${it.text()}" } ?: "Chapter $number"
-            val chapterNumber = number.toFloatOrNull()
+            val chapterNumber = number.toDoubleOrNull() ?: Double.NaN
 
             val picked = Upload(
-                SChapter.create().apply {
-                    url = link.absUrl("href").toHttpUrl().pathSegments[1]
-                    name = chapterName
-                    chapterNumber?.let { this.chapterNumber = it }
+                SChapter(
+                    url = link.absUrl("href").toHttpUrl().pathSegments[1],
+                    name = chapterName,
+                    number = chapterNumber,
                     // Rows with a single upload use .ch-source, rows with several put the group in a dropdown trigger.
-                    scanlators = listOfNotNull(element.selectFirst(".ch-source, .ch-source-name")?.textOrNull())
-                    dateUpload = Instant.tryParse(element.selectFirst("time.ch-time")?.attr("datetime"))
-                },
+                    scanlators = listOfNotNull(element.selectFirst(".ch-source, .ch-source-name")?.textOrNull()),
+                    dateUpload = Instant.tryParse(element.selectFirst("time.ch-time")?.attr("datetime")),
+                    stats = SChapter.Stats(likes = element.selectFirst(".ch-likes")?.attr("title")?.parseCount()),
+                    note = element.selectFirst(".ch-source .verified-mark, .ch-source-trigger .verified-mark")?.attr("title"),
+                ),
                 warning = false,
             )
             val others = element.select(".ch-sources-menu a.ch-sources-item").map { item ->
+                val slug = item.absUrl("href").toHttpUrl().pathSegments[1]
                 Upload(
-                    SChapter.create().apply {
-                        url = item.absUrl("href").toHttpUrl().pathSegments[1]
-                        name = chapterName
-                        chapterNumber?.let { this.chapterNumber = it }
-                        scanlators = listOfNotNull(item.selectFirst(".ch-sources-name")?.textOrNull())
-                        dateUpload = knownDates[url]?.takeIf { it != 0L } ?: item.selectFirst(".ch-sources-time")?.text().parseTimeAgo()
-                    },
+                    SChapter(
+                        url = slug,
+                        name = chapterName,
+                        number = chapterNumber,
+                        scanlators = listOfNotNull(item.selectFirst(".ch-sources-name")?.textOrNull()),
+                        dateUpload = knownDates[slug]?.takeIf { it != 0L } ?: item.selectFirst(".ch-sources-time")?.text().parseTimeAgo(),
+                        stats = SChapter.Stats(likes = item.selectFirst(".ch-sources-likes")?.attr("aria-label")?.parseCount()),
+                        note = item.selectFirst(".verified-mark")?.attr("title"),
+                    ),
                     // The site's warning dot, drawn only on the dropdown's other uploads
                     warning = item.selectFirst(".dot-warn") != null,
                 )
@@ -258,18 +295,29 @@ abstract class Webnex :
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/read/${chapter.url}"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val response = client.get(getChapterUrl(chapter), Fetch.DOCUMENT)
-        // The page list needs the cookie the reader page sets from a script, on its final url after redirects
-        val readerUrl = response.request.url
-        val html = response.body.string()
-        saveScriptCookie(readerUrl, html)
-        val props = html.asJsoup(readerUrl.toString()).readerProps()!!
-        val reader = client.get(readerUrl.resolve(props.pagesUrl)!!, Fetch.XHR.from(readerUrl)).parseAs<ReaderDto>()
+        val base = baseUrl.toHttpUrl()
+        val script = javaClass.getResource("/assets/pages.js")!!.readText()
+        val reader = runWebView<ReaderDto> {
+            userAgent = headers["User-Agent"]!!
+            interceptRequest { request ->
+                val url = request.url
+                val response = when {
+                    url.host != base.host || url.getQueryParameter("_rsc") != null -> null
+                    request.requestHeaders["Accept"].orEmpty().startsWith("image/") -> null
+                    else -> proxyRequest(request, client) { if (url.lastPathSegment == "open") fetch(Fetch.SCRIPT) }
+                }
+                if (request.isForMainFrame && response != null && response.statusCode >= 400) throw HttpException(response.statusCode)
+                response ?: emptyResponse()
+            }
+            poll(100.milliseconds) {
+                evaluateJs("($script)()") { result -> result.parseAs<ReaderDto?>()?.let(::resolve) }
+            }
+            loadUrl(getChapterUrl(chapter))
+        }
+        val pages = reader.pages ?: throw Exception(reader.error)
 
         // Relative /api/image/ paths or absolute CDN urls
-        return reader.pages.mapIndexed { index, url ->
-            Page(index, imageUrl = readerUrl.resolve(url)!!.toString())
-        }
+        return pages.mapIndexed { index, url -> Page(index, imageUrl = base.resolve(url)!!.toString()) }
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(
@@ -279,7 +327,7 @@ abstract class Webnex :
         DemographicFilter(),
         LanguageFilter(),
         RatingFilter(preferences.rating),
-        ChaptersFilter(),
+        NumberFilter("Minimum chapters", "chapters"),
         MatchFilter(),
         GenreFilter(),
         FormatFilter(),
@@ -360,8 +408,11 @@ abstract class Webnex :
         private const val ONE_PER_GROUP = "group"
         private const val ONE_PER_CHAPTER = "chapter"
 
-        private val SCRIPT_COOKIE_REGEX = Regex(""""wnx_\w+=[^"]+"(?:\s*,\s*"[^"]*")*""")
-        private val STRING_LITERAL_REGEX = Regex(""""([^"]*)"""")
+        private val CONTENT_RATINGS = mapOf(
+            "Suggestive" to SManga.ContentRating.Teen,
+            "Erotica" to SManga.ContentRating.Mature,
+            "Pornographic" to SManga.ContentRating.Adults,
+        )
 
         private val TIME_AGO_REGEX = Regex("""(\d+)(mo|y|w|d|h|m) ago""")
 

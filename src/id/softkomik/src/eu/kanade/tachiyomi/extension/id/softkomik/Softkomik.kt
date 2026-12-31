@@ -15,10 +15,13 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.WebViewTimeoutException
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.comicTypeLanguage
 import keiyoushi.utils.cryptoJsDecrypt
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.runWebViewBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Call
 import okhttp3.Headers
@@ -28,9 +31,12 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.nodes.Document
 import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
+import javax.crypto.BadPaddingException
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -126,7 +132,45 @@ abstract class Softkomik : KeiSource() {
         val document = client.get(url, Fetch.XHR).asJsoup()
         val stk = document.extractNextJs<EncryptedPropsDto>()?.stk
             ?: return document.extractNextJs<T>() ?: throw Exception("Could not find page data")
-        return stk.cryptoJsDecrypt(pagePropsKey).parseAs()
+        return decryptPageProps(stk, document).parseAs()
+    }
+
+    // The site changes the passphrase with each build and inlines it in the page's chunks, so read it from there.
+    private suspend fun decryptPageProps(stk: String, document: Document): String {
+        pagePropsKey?.let { key -> stk.tryCryptoJsDecrypt(key)?.let { return it } }
+
+        return pagePropsKeyLock.withLock {
+            // Another request may have read the new key while this one waited.
+            pagePropsKey?.let { key -> stk.tryCryptoJsDecrypt(key)?.let { return it } }
+
+            // Chunk names carry a content hash, so a chunk without the key never needs reading again.
+            val chunkUrls = document.select("script[src*=/_next/static/chunks/]")
+                .map { it.absUrl("src") }
+                .filter { it.isNotEmpty() && it !in chunksWithoutKey }
+                // The route's own chunk holds the key; `_app` is large and only decrypts a cookie with a variable.
+                .sortedByDescending { "/chunks/pages/" in it && "/pages/_app-" !in it }
+
+            for (chunkUrl in chunkUrls) {
+                val script = client.get(chunkUrl, Fetch.SCRIPT.from(document.location())).body.string()
+                for (match in aesPassphraseRegex.findAll(script)) {
+                    val key = match.groupValues[1]
+                    stk.tryCryptoJsDecrypt(key)?.let {
+                        pagePropsKey = key
+                        return it
+                    }
+                }
+                chunksWithoutKey += chunkUrl
+            }
+
+            throw Exception("Could not find the key for the page data")
+        }
+    }
+
+    // A wrong passphrase can still end in valid padding and give garbage, so check for JSON.
+    private fun String.tryCryptoJsDecrypt(key: String): String? = try {
+        cryptoJsDecrypt(key).takeIf { it.startsWith("{") }
+    } catch (_: BadPaddingException) {
+        null
     }
 
     private suspend fun getMangaDetails(slug: String): SManga {
@@ -138,6 +182,7 @@ abstract class Softkomik : KeiSource() {
             author = manga.author
             description = manga.sinopsis
             genres = manga.genre.orEmpty()
+            originalLanguage = comicTypeLanguage(manga.type)
             status = when (manga.status?.lowercase()) {
                 "ongoing" -> SManga.Status.ONGOING
                 "tamat" -> SManga.Status.COMPLETED
@@ -172,7 +217,7 @@ abstract class Softkomik : KeiSource() {
 
         return dto.chapter.map { chapter ->
             val chapterNumStr = chapter.chapter
-            val chapterNum = chapterNumStr.substringBefore(".").toFloatOrNull() ?: -1f
+            val chapterNum = chapterNumStr.substringBefore(".").toDoubleOrNull() ?: Double.NaN
             val displayNum = formatChapterDisplay(chapterNumStr)
             var chapterUrl = "/$slug/chapter/$chapterNumStr"
             if (isRequiredLogin) {
@@ -181,9 +226,9 @@ abstract class Softkomik : KeiSource() {
             SChapter.create().apply {
                 url = chapterUrl
                 name = "Chapter $displayNum"
-                chapterNumber = chapterNum
+                number = chapterNum
             }
-        }.sortedByDescending { it.chapterNumber }
+        }.sortedByDescending { it.number?.takeUnless { n -> n.isNaN() } ?: Double.NEGATIVE_INFINITY }
     }
 
     private fun formatChapterDisplay(chapterStr: String): String {
@@ -326,7 +371,7 @@ abstract class Softkomik : KeiSource() {
     private fun getBearerTokenFromCookie(): BearerTokenDto? {
         synchronized(this) {
             val currentToken = bearerToken
-            if (currentToken != null && currentToken.ex > System.currentTimeMillis()) {
+            if (currentToken != null && currentToken.ex > Clock.System.now().toEpochMilliseconds()) {
                 return currentToken
             }
 
@@ -393,10 +438,14 @@ abstract class Softkomik : KeiSource() {
     }
 
     private fun getSession(route: SessionRoute, call: Call): SessionDto {
-        sessionsByUrlKey[route.key]?.takeIf { it.ex > System.currentTimeMillis() }?.let { return it }
+        sessionsByUrlKey[route.key]
+            ?.takeIf { it.ex > Clock.System.now().toEpochMilliseconds() }
+            ?.let { return it }
 
         synchronized(this) {
-            sessionsByUrlKey[route.key]?.takeIf { it.ex > System.currentTimeMillis() }?.let { return it }
+            sessionsByUrlKey[route.key]
+                ?.takeIf { it.ex > Clock.System.now().toEpochMilliseconds() }
+                ?.let { return it }
             val apiHeaders = headersBuilder()
                 .set("Accept", "application/json")
                 .set("Content-Type", "application/json")
@@ -491,7 +540,7 @@ abstract class Softkomik : KeiSource() {
                                         token = token,
                                         sign = sign,
                                         // Based on response session API, expire the session in 2 hours.
-                                        ex = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(2),
+                                        ex = (Clock.System.now() + 2.hours).toEpochMilliseconds(),
                                         contentAccess = if (!contentToken.isNullOrEmpty() && !contentSign.isNullOrEmpty()) {
                                             ContentAccessDto(contentToken, contentSign)
                                         } else {
@@ -546,8 +595,11 @@ abstract class Softkomik : KeiSource() {
     // The site's own pages; any other first path segment is a series slug.
     private val sitePages = setOf("akun", "img", "komik", "u")
 
-    // NEXT_PUBLIC_ENCRYPTION_KEY from the site's JS bundle.
-    private val pagePropsKey = "nYTInq9MwR4pWa8yeXtu/2iO3t9nGP65WHpWEvqpEdU="
+    @Volatile
+    private var pagePropsKey: String? = null
+    private val pagePropsKeyLock = Mutex()
+    private val chunksWithoutKey: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val aesPassphraseRegex = Regex("""AES\.decrypt\(\s*[\w$]+\s*,\s*"([^"]+)"\s*\)""")
 
     // Inlined in the site's chapter chunk as `String("...").trim()` and appended to every image URL.
     private val imageIdParam = "T4Kmwztku"
